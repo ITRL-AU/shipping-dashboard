@@ -299,6 +299,7 @@ dialog::backdrop{background:rgba(0,0,0,.35)}
   <button class="btn" id="ctrBtn" data-action="ctr-refresh" data-edit hidden title="Ask Claude to look up the containers on the carriers' tracking pages">Refresh containers</button>
   <button class="btn primary" data-action="import" data-edit title="Import a supplier PROJECT DETAILS file (.xlsx) or a dashboard backup (.json)">Import file</button>
   <button class="btn" data-action="export" data-edit title="Save all shipments, archive and history to a .json backup file">Export backup</button>
+  <button class="btn" data-action="export-shipsgo" data-edit title="Excel file in ShipsGo's bulk-upload layout: booking and container numbers of the active sea shipments">Export for ShipsGo</button>
   <button class="btn" id="publishBtn" data-action="publish" data-edit hidden title="Encrypt everything with the team password and publish it to the team's GitHub Pages link">Publish team view</button>
   <div class="type-btns" role="group" aria-label="Shipment type shown">
     <button class="btn" data-action="type" data-type="project" aria-pressed="false" title="Show only project shipments">Project shipments</button>
@@ -988,18 +989,45 @@ function merge(parsed, file){
   return res;
 }
 
+// Skip list (user, 2026-12-08): new shipments unticked in the import review stay out of this and later imports (state.skipped,
+// latest row kept so "Bring back" in Archive -> Skipped in imports can add them as they are now). Changes to existing shipments
+// always go in. Kept on this PC only - never published to the team view.
+const onSkipList = key => !!(state.skipped && state.skipped[key]) && !state.shipments[key];
 async function importFile(file){
   if (!file) return;
   try {
     if (/\.json$/i.test(file.name)) return restoreBackup(JSON.parse(await file.text()), file.name);
-    const parsed = parseWorkbook(await file.arrayBuffer());
-    const res = merge(parsed, file.name);
-    save(); ui.fitted = false; render();
-    const untyped = Object.values(state.shipments).filter(s => !s.archived && !shipType(s)).map(s => s.key);
-    if (untyped.length) typePicker(untyped, () => showSummary(res)); else showSummary(res);
+    const parsed = parseWorkbook(await file.arrayBuffer()), at = new Date().toISOString();
+    const reportAt = parsed.reportDate ? parsed.reportDate + 'T00:00:00Z' : at, fresh = [];
+    for (const row of parsed.rows){
+      if (onSkipList(row.key)) Object.assign(state.skipped[row.key], {fields:row.fields, extra:row.extra, file:file.name, lastReport:reportAt});
+      else if (!state.shipments[row.key] && !fresh.some(r => r.key === row.key)) fresh.push(row);
+    }
+    if (fresh.length) reviewNew(parsed, fresh, file.name, reportAt); else finishImport(parsed, file.name);
   } catch (e) {
     showDialog(`<h2>Couldn't import ${esc(file.name)}</h2><p>${esc(e.message)}</p>`);
   }
+}
+// Review step: the file's new shipments, all ticked; unticked ones go on the skip list when Import is pressed.
+function reviewNew(parsed, fresh, name, reportAt){
+  ui.pendingImport = {parsed, name, reportAt};
+  showDialog(`<h2>New shipments in ${esc(name)}</h2>
+    <p class="muted" style="margin:0;font-size:13px">${plural(fresh.length, 'new shipment')}. Untick any you don't want in the dashboard: they're left out now and in later files too
+      (bring them back under <b>Archive → Skipped in imports</b>). Changes to existing shipments are always imported.${fresh.length > 5 ? ` Scroll the list to see all ${fresh.length}.` : ''}</p>
+    <div class="type-pick">${fresh.map(r => { const f = r.fields, p = projectNo({fields:f});
+      const l1 = `${esc(r.key)} · ${esc(f.project || '')} (${esc(p)})`, l2 = `${esc(f.pol || '?')} → ${esc(f.pod || '?')} · ${esc(f.vessel || 'TBA')}${isISO(f.etd) ? ' · ETD ' + esc(fmtShort(f.etd)) : ''}`;
+      return `<label><span title="${l1}&#10;${l2}"><span class="ln"><b>${esc(r.key)}</b> · ${esc(f.project || '')} (${esc(p)})</span><span class="ln muted">${l2}</span></span>
+      <input type="checkbox" class="keep-box" data-keep="${esc(r.key)}" checked aria-label="Import ${esc(r.key)}"></label>`; }).join('')}</div>`,
+    '<button class="btn" data-action="import-cancel">Cancel import</button><button class="btn primary" data-action="import-go">Import</button>');
+}
+function finishImport(parsed, name){
+  const kept = {...parsed, rows:parsed.rows.filter(r => !onSkipList(r.key))};
+  const res = merge(kept, name);
+  res.total = parsed.rows.length;
+  res.leftOut = [...new Set(parsed.rows.filter(r => onSkipList(r.key)).map(r => r.key))];
+  save(); ui.fitted = false; render();
+  const untyped = Object.values(state.shipments).filter(s => !s.archived && !shipType(s)).map(s => s.key);
+  if (untyped.length) typePicker(untyped, () => showSummary(res)); else showSummary(res);
 }
 
 function restoreBackup(data, name){
@@ -1017,6 +1045,50 @@ function exportBackup(){
   a.href = URL.createObjectURL(blob); a.download = `shipping-dashboard-backup-${today}.json`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ShipsGo bulk upload (user request 2026-11-16) in the layout of ShipsGo's current template (multiple-shipments-sample-ocean.xlsx):
+// sheet "Shipments", columns Reference | Carrier | Booking Number | Container Number | Followers | Tags. Carrier = SCAC code from
+// the template's Carriers sheet (optional - left blank when unknown, ShipsGo works it out). Active sea shipments only: one row per
+// booking (1 ShipsGo credit for all its containers, with one container number as ShipsGo recommends), else one row per container.
+// Reference = project number + FLA (user, 2026-11-16; just the FLA when the PO REF has no P-number - never the project name),
+// tag = shipment type; nothing else (no project names, POs or customers).
+const SHIPSGO_SCAC = [[/\bCOSCO\b(?!.*SPECIAL)/, 'COSU'], [/\bOOCL\b/, 'OOLU'], [/\bANL\b/, 'ANNU'], [/\bCMA\b/, 'CMDU'], [/\bMSC\b|MEDITERRANEAN SHIP/, 'MSCU'],
+  [/MAERSK/, 'MAEU'], [/HAPAG/, 'HLCU'], [/^ONE\b|OCEAN NETWORK/, 'ONEY'], [/EVERGREEN/, 'EGLV'], [/\bHMM\b|HYUNDAI/, 'HDMU'], [/YANG ?MING/, 'YMLU'],
+  [/\bZIM\b/, 'ZIMU'], [/WAN ?HAI/, '22AA'], [/\bPIL\b|PACIFIC INTERNATIONAL/, 'PCIU'], [/\bAPL\b/, 'APLU'], [/SWIRE|CHINA NAVIGATION/, 'CHVW'],
+  [/HAMBURG ?S(U|Ü)D/, 'SUDU'], [/\bSITC\b/, '12PD'], [/\bTS LINES?\b/, 'TSTU'], [/\bKMTC\b/, 'KMTU'], [/\bRCL\b|REGIONAL CONTAINER/, 'REGU'],
+  [/SEALAND/, 'SEJJ'], [/MATSON/, 'MATS'], [/SINOTRANS/, '12IH'], [/\bCU LINES?\b/, 'CULU'], [/GOLD ?STAR/, 'GSLU'], [/INTERASIA/, 'IAAU'], [/SINOKOR/, 'SKLU']];
+function exportShipsgo(){
+  const rows = [['Reference', 'Carrier', 'Booking Number', 'Container Number', 'Followers', 'Tags']];
+  const byBooking = new Map(), skipped = [], noCarrier = new Set();
+  const scacOf = d => { const c = String(d.f.carrier || '').toUpperCase(), hit = SHIPSGO_SCAC.find(([re]) => re.test(c));
+    return hit ? hit[1] : /^OOCL\b/i.test(d.vehicle || '') && blank(d.f.carrier) ? 'OOLU' : ''; };
+  const refOf = d => { const p = String(d.f.poRef || '').match(/P\d{4,6}/i); return (p ? p[0].toUpperCase() + ' ' : '') + d.key; }; // "P72493 FLA1163"
+  const list = Object.values(state.shipments).filter(s => !s.archived).map(derive).filter(d => d.mode === 'sea').sort((a, b) => a.key.localeCompare(b.key));
+  for (const d of list){
+    const scac = scacOf(d), tag = d.type ? d.type.toUpperCase() : '', ref = refOf(d);
+    if (!scac && (d.refs.booking.length || d.refs.containers.length)) noCarrier.add(d.key);
+    if (d.refs.booking.length){
+      for (const b of d.refs.booking){
+        const row = byBooking.get(b);
+        if (row){ if (!row[0].split(', ').includes(ref)) row[0] += ', ' + ref; continue; }
+        const r = [ref, scac, b, d.refs.containers[0] || '', '', tag];
+        byBooking.set(b, r); rows.push(r);
+      }
+    } else if (d.refs.containers.length) d.refs.containers.forEach(c => rows.push([ref, scac, '', c, '', tag]));
+    else skipped.push(d.key);
+  }
+  const n = rows.length - 1;
+  if (!n) return showDialog(`<h2>Nothing to export for ShipsGo</h2><p>None of the active sea shipments has a booking or container number yet. They come from the supplier file's booking and container columns, or can be added in a shipment's details under <b>Booking &amp; container tracking</b>.</p>`);
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [{wch:30}, {wch:10}, {wch:20}, {wch:16}, {wch:24}, {wch:12}];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Shipments');
+  XLSX.writeFile(wb, `shipsgo-upload-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  showDialog(`<h2>ShipsGo file saved</h2>
+    <p>${plural(n, 'row')}, which is <b>${plural(n, 'ShipsGo credit')}</b> (about US$${n * 2}). In ShipsGo: <b>Track New Shipment → Excel upload</b>, drop the file in, then <b>Analyse the File</b> before confirming.</p>
+    <p class="muted" style="font-size:13px">It contains only booking/container numbers, the carrier code, the project number + FLA as the reference (e.g. P72493 FLA1163) and the shipment type as the tag. No project names, POs or customers.</p>
+    ${noCarrier.size ? `<p class="muted" style="font-size:13px">Carrier left blank (not in ShipsGo's list, e.g. CaroTrans, or not given): ${esc([...noCarrier].join(', '))}. ShipsGo works it out from the number.</p>` : ''}
+    ${skipped.length ? `<p class="muted" style="font-size:13px">Left out, no booking or container number yet: ${esc(skipped.join(', '))}.</p>` : ''}`);
 }
 
 // ---------- Dialogs ----------
@@ -1060,6 +1132,7 @@ function showSummary(r){
   const warn = [];
   if (r.duplicates.length) warn.push(`Duplicate rows for ${esc(r.duplicates.join(', '))}. The last row was used.`);
   if (r.skipped) warn.push(`${plural(r.skipped,'row')} skipped because they had no FLA or PO REF.`);
+  if (r.leftOut && r.leftOut.length) warn.push(`Left out (on your skip list): ${esc(r.leftOut.join(', '))}. Bring any back under Archive → Skipped in imports.`);
   if (r.unknownHeaders.length) warn.push(`New columns kept as extra details: ${esc(r.unknownHeaders.join(', '))}.`);
   if (r.missingColumns.length) warn.push(`Columns not in this file (previous values kept): ${esc(r.missingColumns.join(', '))}.`);
   if (warn.length) h += `<h3>Notes</h3><ul>${warn.map(w => `<li>${w}</li>`).join('')}</ul>`;
@@ -1619,11 +1692,12 @@ document.addEventListener('click', e => {
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const a = el.dataset.action, key = el.dataset.fla;
-  if (TEAM && ['import', 'export', 'archive', 'restore', 'archive-project', 'restore-project', 'ais-refresh', 'ctr-refresh', 'publish', 'publish-go',
+  if (TEAM && ['import', 'export', 'export-shipsgo', 'archive', 'restore', 'archive-project', 'restore-project', 'ais-refresh', 'ctr-refresh', 'publish', 'publish-go',
     'refs-edit', 'refs-reset', 'event-del'].includes(a)) return; // read-only
   switch (a){
     case 'import': fileInput.click(); break;
     case 'export': exportBackup(); break;
+    case 'export-shipsgo': exportShipsgo(); break;
     case 'toggle-sidebar': toggleSidebar(); break;
     case 'tab': ui.tab = el.dataset.tab; ui.detail = null; render(); break;
     case 'detail':

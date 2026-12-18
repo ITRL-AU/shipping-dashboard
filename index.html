@@ -116,6 +116,7 @@ button{font:inherit;color:inherit}
 .type-pick{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:12px;max-height:302px;overflow-y:auto}
 .type-pick label{display:flex;align-items:center;gap:12px;font-size:13px;line-height:18px;border:1px solid var(--border);border-radius:8px;padding:8px 10px}
 .type-pick label > span{flex:1;min-width:0}
+.type-pick .rm{flex:none;display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--text-2);cursor:pointer}
 .type-pick .ln{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .banner{background:color-mix(in srgb,var(--warning) 22%,var(--surface));border-bottom:1px solid var(--border);padding:6px 16px;font-size:13px}
 
@@ -989,42 +990,33 @@ function merge(parsed, file){
   return res;
 }
 
-// Skip list (user, 2026-12-08): new shipments unticked in the import review stay out of this and later imports (state.skipped,
-// latest row kept so "Bring back" in Archive -> Skipped in imports can add them as they are now). Changes to existing shipments
-// always go in. Kept on this PC only - never published to the team view.
-const onSkipList = key => !!(state.skipped && state.skipped[key]) && !state.shipments[key];
 async function importFile(file){
   if (!file) return;
   try {
     if (/\.json$/i.test(file.name)) return restoreBackup(JSON.parse(await file.text()), file.name);
-    const parsed = parseWorkbook(await file.arrayBuffer()), at = new Date().toISOString();
-    const reportAt = parsed.reportDate ? parsed.reportDate + 'T00:00:00Z' : at, fresh = [];
-    for (const row of parsed.rows){
-      if (onSkipList(row.key)) Object.assign(state.skipped[row.key], {fields:row.fields, extra:row.extra, file:file.name, lastReport:reportAt});
-      else if (!state.shipments[row.key] && !fresh.some(r => r.key === row.key)) fresh.push(row);
-    }
-    if (fresh.length) reviewNew(parsed, fresh, file.name, reportAt); else finishImport(parsed, file.name);
+    const parsed = parseWorkbook(await file.arrayBuffer());
+    const fresh = [...new Map(parsed.rows.filter(r => !state.shipments[r.key]).map(r => [r.key, r])).values()];
+    if (fresh.length) reviewNew(parsed, fresh, file.name); else finishImport(parsed, file.name, []);
   } catch (e) {
     showDialog(`<h2>Couldn't import ${esc(file.name)}</h2><p>${esc(e.message)}</p>`);
   }
 }
-// Review step: the file's new shipments, all ticked; unticked ones go on the skip list when Import is pressed.
-function reviewNew(parsed, fresh, name, reportAt){
-  ui.pendingImport = {parsed, name, reportAt};
+// Before adding (user, 2026-12-08): the file's new shipments are listed, none ticked; tick any not required and they are left out of
+// this import only (the next file lists them again). Updates to existing shipments always go in.
+function reviewNew(parsed, fresh, name){
+  ui.pendingImport = {parsed, name};
   showDialog(`<h2>New shipments in ${esc(name)}</h2>
-    <p class="muted" style="margin:0;font-size:13px">${plural(fresh.length, 'new shipment')}. Untick any you don't want in the dashboard: they're left out now and in later files too
-      (bring them back under <b>Archive → Skipped in imports</b>). Changes to existing shipments are always imported.${fresh.length > 5 ? ` Scroll the list to see all ${fresh.length}.` : ''}</p>
-    <div class="type-pick">${fresh.map(r => { const f = r.fields, p = projectNo({fields:f});
-      const l1 = `${esc(r.key)} · ${esc(f.project || '')} (${esc(p)})`, l2 = `${esc(f.pol || '?')} → ${esc(f.pod || '?')} · ${esc(f.vessel || 'TBA')}${isISO(f.etd) ? ' · ETD ' + esc(fmtShort(f.etd)) : ''}`;
-      return `<label><span title="${l1}&#10;${l2}"><span class="ln"><b>${esc(r.key)}</b> · ${esc(f.project || '')} (${esc(p)})</span><span class="ln muted">${l2}</span></span>
-      <input type="checkbox" class="keep-box" data-keep="${esc(r.key)}" checked aria-label="Import ${esc(r.key)}"></label>`; }).join('')}</div>`,
+    <p class="muted" style="margin:0;font-size:13px">${plural(fresh.length, 'new shipment')} will be added. Tick any that aren't required to leave them out of this import.
+      Updates to existing shipments are always imported.${fresh.length > 5 ? ` Scroll the list to see all ${fresh.length}.` : ''}</p>
+    <div class="type-pick">${fresh.map(r => { const f = r.fields;
+      const l1 = `${esc(r.key)} · ${esc(f.project || '')} (${esc(projectNo({fields:f}))})`, l2 = `${esc(f.pol || '?')} → ${esc(f.pod || '?')} · ${esc(f.vessel || 'TBA')}${isISO(f.etd) ? ' · ETD ' + esc(fmtShort(f.etd)) : ''}`;
+      return `<label><span title="${l1}&#10;${l2}"><span class="ln"><b>${esc(r.key)}</b> · ${esc(f.project || '')} (${esc(projectNo({fields:f}))})</span><span class="ln muted">${l2}</span></span>
+      <span class="rm"><input type="checkbox" data-remove="${esc(r.key)}"> Remove</span></label>`; }).join('')}</div>`,
     '<button class="btn" data-action="import-cancel">Cancel import</button><button class="btn primary" data-action="import-go">Import</button>');
 }
-function finishImport(parsed, name){
-  const kept = {...parsed, rows:parsed.rows.filter(r => !onSkipList(r.key))};
-  const res = merge(kept, name);
-  res.total = parsed.rows.length;
-  res.leftOut = [...new Set(parsed.rows.filter(r => onSkipList(r.key)).map(r => r.key))];
+function finishImport(parsed, name, removed){
+  const res = merge({...parsed, rows:parsed.rows.filter(r => !removed.includes(r.key))}, name);
+  res.total = parsed.rows.length; res.removed = removed;
   save(); ui.fitted = false; render();
   const untyped = Object.values(state.shipments).filter(s => !s.archived && !shipType(s)).map(s => s.key);
   if (untyped.length) typePicker(untyped, () => showSummary(res)); else showSummary(res);
@@ -1132,7 +1124,7 @@ function showSummary(r){
   const warn = [];
   if (r.duplicates.length) warn.push(`Duplicate rows for ${esc(r.duplicates.join(', '))}. The last row was used.`);
   if (r.skipped) warn.push(`${plural(r.skipped,'row')} skipped because they had no FLA or PO REF.`);
-  if (r.leftOut && r.leftOut.length) warn.push(`Left out (on your skip list): ${esc(r.leftOut.join(', '))}. Bring any back under Archive → Skipped in imports.`);
+  if (r.removed && r.removed.length) warn.push(`Not added (ticked to remove): ${esc(r.removed.join(', '))}. They'll be listed again in the next file.`);
   if (r.unknownHeaders.length) warn.push(`New columns kept as extra details: ${esc(r.unknownHeaders.join(', '))}.`);
   if (r.missingColumns.length) warn.push(`Columns not in this file (previous values kept): ${esc(r.missingColumns.join(', '))}.`);
   if (warn.length) h += `<h3>Notes</h3><ul>${warn.map(w => `<li>${w}</li>`).join('')}</ul>`;
@@ -1693,7 +1685,7 @@ document.addEventListener('click', e => {
   if (!el) return;
   const a = el.dataset.action, key = el.dataset.fla;
   if (TEAM && ['import', 'export', 'export-shipsgo', 'archive', 'restore', 'archive-project', 'restore-project', 'ais-refresh', 'ctr-refresh', 'publish', 'publish-go',
-    'refs-edit', 'refs-reset', 'event-del'].includes(a)) return; // read-only
+    'refs-edit', 'refs-reset', 'event-del', 'import-go', 'import-cancel'].includes(a)) return; // read-only
   switch (a){
     case 'import': fileInput.click(); break;
     case 'export': exportBackup(); break;
@@ -1731,6 +1723,13 @@ document.addEventListener('click', e => {
       for (const sel of dlg.querySelectorAll('select[data-pick]')) if (sel.value) setType(sel.dataset.pick, sel.value);
       save(); render(); dlg.close(); break;
     case 'types-later': dlg.close(); break;
+    case 'import-go': { // new-shipment review: ticked ones are left out of this import
+      const p = ui.pendingImport; ui.pendingImport = null;
+      if (!p) break;
+      const removed = [...dlg.querySelectorAll('input[data-remove]:checked')].map(cb => cb.dataset.remove);
+      dlg.close(); finishImport(p.parsed, p.name, removed); break;
+    }
+    case 'import-cancel': ui.pendingImport = null; dlg.close(); break;
     case 'track-copy': { // copy the number, open the carrier's tracking page (the number is pasted there, never sent by the dashboard)
       if (navigator.clipboard) navigator.clipboard.writeText(el.dataset.num).catch(() => {});
       window.open(el.dataset.url, '_blank', 'noopener');
